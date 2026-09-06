@@ -107,15 +107,20 @@ def test_flops_per_token_causal_halves_the_attention_term():
 
 
 def test_training_memory_matches_measured_medium_run():
-    # Ground truth: the full `medium-fineweb` pretrain reported
+    # Reference: the full `medium-fineweb` pretrain reported
     # `train/peak_mem_gib` = 21.9 GiB, flat across all 20000 steps, on an
     # A100 40GB SXM4 at batch 8 / seq 2048 / compile=true (full AdamW).
     # See privatedocs/reference/hardware.md#vram-budget-formulas.
-    MEASURED_GIB = 21.9
+    #
+    # That run predates `enable_gqa=True` (which a 4070 micro-benchmark puts at
+    # ~0.1 GiB/row, so ~0.9 GiB at batch 8), so the estimate is expected to land
+    # a little *under* 21.9 now - the true post-gqa A100 peak has not been
+    # re-measured. Band: within -8% / +10% of the reference.
+    REFERENCE_GIB = 21.9
     n = DOC_PARAM_COUNTS["medium"]
     est = training_memory(PRESETS["medium"], batch_size=8, seq_len=2048, n_params=n, compiled=True)
-    rel = (est.total / 1024**3 - MEASURED_GIB) / MEASURED_GIB
-    assert 0.0 <= rel <= 0.10, f"{est.as_gib()['total']:.2f} GiB vs measured {MEASURED_GIB}"
+    rel = (est.total / 1024**3 - REFERENCE_GIB) / REFERENCE_GIB
+    assert -0.08 <= rel <= 0.10, f"{est.as_gib()['total']:.2f} GiB vs reference {REFERENCE_GIB}"
 
 
 def test_training_memory_residency_is_bytes_per_param():

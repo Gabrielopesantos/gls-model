@@ -192,8 +192,9 @@ def _activation_bytes_per_token_per_layer(cfg: ModelConfig, *, compiled: bool) -
     saved = (
         _BF16 * cfg.d_model  # block input: residual feeding input_layernorm
         + _BF16 * cfg.d_model  # input_layernorm output: q/k/v_proj input
-        + _BF16 * (q_width + 2 * kv_width)  # q, k, v projections (pre-SDPA)
-        + _BF16 * 2 * q_width  # K, V broadcast to n_heads for SDPA (see enable_gqa note)
+        + _BF16 * (q_width + 2 * kv_width)  # q, k, v projections
+        + _BF16
+        * q_width  # post-RoPE q saved by SDPA (k, v reuse the projections; enable_gqa: no widen)
         + _BF16 * cfg.d_model  # SDPA output: o_proj input
         + _FP32 * cfg.n_heads  # flash-attention logsumexp, one row per head per token
         + _BF16 * cfg.d_model  # residual feeding post_attention_layernorm
@@ -314,7 +315,6 @@ class Attention(nn.Module):
         self.n_heads = cfg.n_heads
         self.n_kv_heads = cfg.n_kv_heads
         self.head_dim = cfg.head_dim
-        self.n_rep = cfg.n_heads // cfg.n_kv_heads
 
         q_out = cfg.n_heads * cfg.head_dim
         kv_out = cfg.n_kv_heads * cfg.head_dim
@@ -348,11 +348,11 @@ class Attention(nn.Module):
             v = torch.cat((past_kv[1], v), dim=2)
         new_kv = (k, v) if return_kv else None
 
-        # GQA: replicate each KV head n_rep times to face all query heads. Kept
-        # explicit - the incremental-decode path reads it closely.
-        k = k.repeat_interleave(self.n_rep, dim=1)
-        v = v.repeat_interleave(self.n_rep, dim=1)
-
+        # GQA: k and v carry n_kv_heads, q carries n_heads. enable_gqa=True lets
+        # SDPA broadcast the KV heads inside the kernel - the alternative, a
+        # repeat_interleave to n_heads before the call, materialises the widened
+        # K and V and (in training) autograd saves them, which is 4x the KV
+        # activation bytes for no numerical difference.
         # Three shapes reach this line. Prefill from an empty cache: q and k span
         # the same positions, is_causal handles it. A single decode step (T == 1)
         # against a warm cache attends the whole cache and needs no mask. A
@@ -365,9 +365,11 @@ class Attention(nn.Module):
             attend_prefix = torch.ones(T, offset, dtype=torch.bool, device=x.device)
             causal = torch.ones(T, T, dtype=torch.bool, device=x.device).tril()
             attn_mask = torch.cat((attend_prefix, causal), dim=1)
-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, enable_gqa=True)
         else:
-            out = F.scaled_dot_product_attention(q, k, v, is_causal=past_kv is None)
+            out = F.scaled_dot_product_attention(
+                q, k, v, is_causal=past_kv is None, enable_gqa=True
+            )
         out = out.transpose(1, 2).reshape(B, T, self.n_heads * self.head_dim)
         return self.o_proj(out), new_kv
 
