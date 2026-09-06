@@ -214,8 +214,11 @@ def train(cfg: TrainConfig) -> Path:
     tokens_per_step = cfg.batch_size * cfg.grad_accum * block_size
     # train/mfu: achieved FLOP/s as a fraction of the card's dense bf16 peak.
     # Logged only when the peak is known (env._PEAK_BF16_FLOPS) - a guessed peak
-    # would make the number meaningless.
+    # would make the number meaningless. Both attention-FLOP conventions are
+    # logged: train/mfu (full seq_len, comparable to published numbers) and
+    # train/mfu_causal (half attention term - see GLSModel.flops_per_token).
     flops_per_token = trainer.model.flops_per_token(block_size)
+    flops_per_token_causal = trainer.model.flops_per_token(block_size, causal=True)
     peak_flops = env.peak_bf16_flops() if rt.is_cuda else None
     t0 = time.time()
     last_eval: dict[str, float] = {}
@@ -320,7 +323,9 @@ def train(cfg: TrainConfig) -> Path:
                         torch.cuda.max_memory_allocated() / 1024**3, 3
                     )
                 if peak_flops is not None:
-                    row["train/mfu"] = round(flops_per_token * tokens_per_step / dt / peak_flops, 4)
+                    achieved = tokens_per_step / dt / peak_flops
+                    row["train/mfu"] = round(flops_per_token * achieved, 4)
+                    row["train/mfu_causal"] = round(flops_per_token_causal * achieved, 4)
                 run.log(row, step=step)
 
             saved_after: int | None = None

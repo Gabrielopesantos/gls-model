@@ -83,14 +83,24 @@ def test_flops_per_token_is_the_palm_estimate():
     cfg = PRESETS["small"]
     model = GLSModel(cfg)
     seq = 128
-    expected = (
-        6 * model.num_parameters(trainable_only=False) + 12 * cfg.n_layers * cfg.d_model * seq
-    )
-    assert model.flops_per_token(seq) == expected
+    params_term = 6 * model.num_parameters(trainable_only=False)
+    assert model.flops_per_token(seq) == params_term + 12 * cfg.n_layers * cfg.d_model * seq
     # attention term scales with context
     assert model.flops_per_token(256) - model.flops_per_token(128) == (
         12 * cfg.n_layers * cfg.d_model * 128
     )
+
+
+def test_flops_per_token_causal_halves_the_attention_term():
+    cfg = PRESETS["small"]
+    model = GLSModel(cfg)
+    seq = 128
+    params_term = 6 * model.num_parameters(trainable_only=False)
+    attn = 12 * cfg.n_layers * cfg.d_model * seq
+    assert model.flops_per_token(seq, causal=True) == params_term + attn // 2
+    # the 6N parameter term is identical; only attention differs
+    diff = model.flops_per_token(seq) - model.flops_per_token(seq, causal=True)
+    assert diff == attn // 2
 
 
 # --- training-memory estimate ----------------------------------------------

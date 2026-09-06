@@ -533,20 +533,30 @@ class GLSModel(nn.Module):
         """Tied weights are counted once (nn.Module.parameters dedupes)."""
         return sum(p.numel() for p in self.parameters() if p.requires_grad or not trainable_only)
 
-    def flops_per_token(self, seq_len: int) -> float:
-        """Forward+backward FLOPs for one token at context ``seq_len`` - the PaLM
-        appendix estimate (``nanoGPT``'s ``estimate_mfu``): ``6N`` for the
-        parameter matmuls plus ``12 * n_layers * d_model * seq_len`` for attention
-        (QK^T and AV, ×2 mul+add, ×3 fwd+bwd; ``n_heads * head_dim == d_model`` in
-        every preset, so the term is written in ``d_model``).
+    def flops_per_token(self, seq_len: int, *, causal: bool = False) -> float:
+        """Forward+backward FLOPs for one token at context ``seq_len``: ``6N`` for
+        the parameter matmuls plus an attention term. ``n_heads * head_dim ==
+        d_model`` in every preset, so the attention term is written in
+        ``d_model``.
 
-        Feeds ``train/mfu``. The figure in ``medium-run-results.md`` (~42%)
-        predates this and used a smaller hand-estimated attention term (2.12 vs
-        2.42 GFLOP/token at the ``medium`` shape); recomputed with this formula
-        the same run is ~48% MFU.
+        Two conventions, both defensible, differing only in the attention term:
+
+        - ``causal=False`` (default): ``12 * n_layers * d_model * seq_len`` -
+          QK^T and AV, ×2 mul+add, ×3 fwd+bwd, counting the full ``seq_len``.
+          This is the PaLM appendix / ``nanoGPT`` ``estimate_mfu`` estimate, so
+          the resulting MFU is comparable to published numbers. ``medium`` at
+          ctx 2048: 2.42 GFLOP/token.
+        - ``causal=True``: half that. A causal mask means each query attends to
+          ~half the keys on average, so QK^T and AV each halve. Closer to the
+          work the kernel actually does. ``medium`` at ctx 2048: 2.12
+          GFLOP/token - which is the ~42% MFU in ``medium-run-results.md``,
+          against ~48% for the full-``seq_len`` convention on the same run.
+
+        The loop logs both (``train/mfu`` and ``train/mfu_causal``).
         """
         n = self.num_parameters(trainable_only=False)
-        return 6 * n + 12 * self.cfg.n_layers * self.cfg.d_model * seq_len
+        attn = (6 if causal else 12) * self.cfg.n_layers * self.cfg.d_model * seq_len
+        return 6 * n + attn
 
 
 def build_model(tier: str) -> GLSModel:
