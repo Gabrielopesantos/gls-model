@@ -132,6 +132,131 @@ def kv_bytes_per_token(cfg: ModelConfig, dtype_bytes: int = 2) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# training-memory estimate                                                    #
+# --------------------------------------------------------------------------- #
+
+_BF16 = 2
+_FP32 = 4
+# CUDA context + allocator slack + the grad-norm reduction temporaries: a fixed
+# cost that does not scale with the model at these sizes. Measured as the gap
+# between the linear-fit fixed term (~5.1 GiB, hardware.md) and 16 B/param of
+# residency for `medium` (4.52 GiB). Rounded up - this estimate sizes rentals.
+_FIXED_OVERHEAD_BYTES = 640 * 1024**2
+
+
+@dataclass(frozen=True)
+class MemoryEstimate:
+    """Training VRAM residency at a concrete ``(batch, seq)``, broken into the
+    pools that scale differently. Bytes. See :func:`training_memory`."""
+
+    weights: int  # fp32 master copy
+    grads: int  # fp32
+    optimizer: int  # AdamW moments (fp32 pair = 8 B/param, int8 pair = 2 B/param)
+    activations: int  # saved-for-backward tensors, summed over all layers and rows
+    logits: int  # the lm_head output + cross_entropy's fp32 promotion + log_softmax
+    overhead: int  # CUDA context, allocator slack, reduction temporaries
+
+    @property
+    def residency(self) -> int:
+        """Allocated once and held for the whole run - weights, grads, moments."""
+        return self.weights + self.grads + self.optimizer
+
+    @property
+    def total(self) -> int:
+        return self.residency + self.activations + self.logits + self.overhead
+
+    def as_gib(self) -> dict[str, float]:
+        d = {k: v / 1024**3 for k, v in asdict(self).items()}
+        d["residency"] = self.residency / 1024**3
+        d["total"] = self.total / 1024**3
+        return d
+
+
+def _activation_bytes_per_token_per_layer(cfg: ModelConfig, *, compiled: bool) -> int:
+    """The tensors autograd pins from one decoder block for one token's backward.
+
+    Counts what ``torch.autograd`` actually saves - Linear *inputs* (needed for
+    ``grad_weight``), not Linear outputs; the flash-attention logsumexp; the
+    SwiGLU factors - under ``torch.autocast(bf16)``, so a projection output is
+    2 bytes, not 4. It does **not** model the whole forward graph the way
+    torchinfo's footer does; it models residency at the backward's peak.
+
+    ``compiled=True`` (the default, matching ``configs/*.toml``) assumes Inductor
+    fuses the fp32 chains inside ``RMSNorm`` (``model.py`` forces ``x.float()``)
+    and the fp32 RoPE promotion (``cos``/``sin`` are fp32 buffers) into their
+    consumers, so those intermediates never land in global memory. ``False``
+    adds them back - the eager path really does pay them.
+    """
+    q_width = cfg.n_heads * cfg.head_dim
+    kv_width = cfg.n_kv_heads * cfg.head_dim
+    saved = (
+        _BF16 * cfg.d_model  # block input: residual feeding input_layernorm
+        + _BF16 * cfg.d_model  # input_layernorm output: q/k/v_proj input
+        + _BF16 * (q_width + 2 * kv_width)  # q, k, v projections (pre-SDPA)
+        + _BF16 * 2 * q_width  # K, V broadcast to n_heads for SDPA (see enable_gqa note)
+        + _BF16 * cfg.d_model  # SDPA output: o_proj input
+        + _FP32 * cfg.n_heads  # flash-attention logsumexp, one row per head per token
+        + _BF16 * cfg.d_model  # residual feeding post_attention_layernorm
+        + _BF16 * cfg.d_model  # post_attention_layernorm output: gate/up_proj input
+        + _BF16 * 3 * cfg.d_ff  # SwiGLU: gate_proj out, up_proj out, silu(gate)*up
+    )
+    if not compiled:
+        saved += _FP32 * 2 * cfg.d_model  # two RMSNorm fp32 mean-square chains
+        saved += _FP32 * (q_width + kv_width)  # fp32 q, k from the RoPE promotion
+    return saved
+
+
+def training_memory(
+    cfg: ModelConfig,
+    *,
+    batch_size: int,
+    seq_len: int,
+    n_params: int,
+    optimizer_bytes_per_param: int = 16,
+    compiled: bool = True,
+    loss_chunks: int = 1,
+) -> MemoryEstimate:
+    """Estimate steady-state training VRAM for this config at ``(batch, seq)``.
+
+    This is the number ``gls model summary`` reports, and the one to size a
+    rental from *before* a run has logged ``train/peak_mem_gib``. It is
+    deliberately built to err a few percent **high**: an OOM at hour 3 of a
+    rental costs more than a slightly oversized box.
+
+    ``n_params`` is passed in rather than derived so callers use the deduped
+    :meth:`GLSModel.num_parameters` count (tied ``lm_head`` counted once).
+
+    ``optimizer_bytes_per_param``: 16 for full AdamW (fp32 weights 4 + fp32
+    grads 4 + two fp32 moments 8), 10 for an 8-bit optimizer (int8 moments,
+    2 B/param) - the two rows in hardware.md's VRAM table.
+
+    ``loss_chunks``: the ``ModelConfig.loss_chunks`` value - chunked
+    cross-entropy divides the logits pool by the chunk count.
+
+    Calibration: for ``medium`` at batch 8 / seq 2048 / compiled this lands
+    within ~5% of the 21.9 GiB measured on an A100 40GB over the full
+    ``medium-fineweb`` run (hardware.md). ``tests/test_model.py`` pins it.
+    """
+    per_param_moments = max(optimizer_bytes_per_param - 2 * _FP32, 0)
+    layer_act = (
+        _activation_bytes_per_token_per_layer(cfg, compiled=compiled)
+        * seq_len
+        * cfg.n_layers
+        * batch_size
+    )
+    # bf16 logits + cross_entropy's fp32 promotion + the fp32 log_softmax it saves
+    logits = cfg.vocab * seq_len * batch_size * (_BF16 + 2 * _FP32) // max(loss_chunks, 1)
+    return MemoryEstimate(
+        weights=n_params * _FP32,
+        grads=n_params * _FP32,
+        optimizer=n_params * per_param_moments,
+        activations=layer_act,
+        logits=logits,
+        overhead=_FIXED_OVERHEAD_BYTES,
+    )
+
+
+# --------------------------------------------------------------------------- #
 # building blocks                                                             #
 # --------------------------------------------------------------------------- #
 

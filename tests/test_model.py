@@ -20,6 +20,7 @@ from gls.model import (
     build_rope_cache,
     llama_config_dict,
     to_llama_state_dict,
+    training_memory,
 )
 
 # Parameter counts from privatedocs/plan/model-sizes.md#tiers, recomputed by the
@@ -90,6 +91,56 @@ def test_flops_per_token_is_the_palm_estimate():
     assert model.flops_per_token(256) - model.flops_per_token(128) == (
         12 * cfg.n_layers * cfg.d_model * 128
     )
+
+
+# --- training-memory estimate ----------------------------------------------
+
+
+def test_training_memory_matches_measured_medium_run():
+    # Ground truth: the full `medium-fineweb` pretrain reported
+    # `train/peak_mem_gib` = 21.9 GiB, flat across all 20000 steps, on an
+    # A100 40GB SXM4 at batch 8 / seq 2048 / compile=true (full AdamW).
+    # See privatedocs/reference/hardware.md#vram-budget-formulas.
+    MEASURED_GIB = 21.9
+    n = DOC_PARAM_COUNTS["medium"]
+    est = training_memory(PRESETS["medium"], batch_size=8, seq_len=2048, n_params=n, compiled=True)
+    rel = (est.total / 1024**3 - MEASURED_GIB) / MEASURED_GIB
+    assert 0.0 <= rel <= 0.10, f"{est.as_gib()['total']:.2f} GiB vs measured {MEASURED_GIB}"
+
+
+def test_training_memory_residency_is_bytes_per_param():
+    n = DOC_PARAM_COUNTS["small"]
+    full = training_memory(PRESETS["small"], batch_size=1, seq_len=512, n_params=n)
+    assert full.residency == n * 16  # fp32 weights + fp32 grads + two fp32 moments
+    eightbit = training_memory(
+        PRESETS["small"], batch_size=1, seq_len=512, n_params=n, optimizer_bytes_per_param=10
+    )
+    assert eightbit.residency == n * 10  # int8 moment pair
+    assert eightbit.activations == full.activations  # optimizer choice is residency only
+
+
+def test_training_memory_activations_scale_linearly():
+    cfg, n = PRESETS["medium"], DOC_PARAM_COUNTS["medium"]
+    a1 = training_memory(cfg, batch_size=1, seq_len=2048, n_params=n)
+    a4 = training_memory(cfg, batch_size=4, seq_len=2048, n_params=n)
+    # everything that is not fixed residency + overhead scales with batch
+    per_row = (a4.activations + a4.logits - a1.activations - a1.logits) / 3
+    assert per_row == a1.activations + a1.logits
+
+
+def test_training_memory_eager_costs_more_than_compiled():
+    cfg, n = PRESETS["medium"], DOC_PARAM_COUNTS["medium"]
+    eager = training_memory(cfg, batch_size=8, seq_len=2048, n_params=n, compiled=False)
+    compiled = training_memory(cfg, batch_size=8, seq_len=2048, n_params=n, compiled=True)
+    assert eager.activations > compiled.activations
+
+
+def test_training_memory_loss_chunks_shrinks_logits():
+    cfg, n = PRESETS["medium"], DOC_PARAM_COUNTS["medium"]
+    whole = training_memory(cfg, batch_size=8, seq_len=2048, n_params=n)
+    chunked = training_memory(cfg, batch_size=8, seq_len=2048, n_params=n, loss_chunks=8)
+    assert chunked.logits == whole.logits // 8
+    assert chunked.activations == whole.activations
 
 
 # --- RoPE contributes zero parameters ---------------------------------------

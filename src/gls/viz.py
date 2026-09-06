@@ -6,10 +6,12 @@ Neither library is a runtime dependency - they live in the ``viz`` group
 its backend is missing, the same way ``gls.evaluate`` treats ``lm-eval`` and
 ``transformers``.
 
-This is the per-layer shape and parameter view. The instance-sizing number is
-the measured ``train/peak_mem_gib`` the loop logs, not torchinfo's "Estimated
-Total Size" footer, which overestimates the training residency (it sums every
-module output tensor and models neither autocast nor SDPA nor compile fusion).
+This is the per-layer shape and parameter view. torchinfo's "Estimated Total
+Size" footer is stripped (:func:`_strip_size_footer`) - it sums every module
+output tensor in fp32 and models neither autocast nor SDPA nor compile fusion,
+so it overestimates training residency by ~1.8x. In its place the note prints
+:func:`gls.model.training_memory`, an enumerated saved-activation estimate
+calibrated to the measured ``train/peak_mem_gib``.
 """
 
 from __future__ import annotations
@@ -19,11 +21,27 @@ from pathlib import Path
 
 import torch
 
-from gls.model import PRESETS, ModelConfig, build_model, kv_bytes_per_token
+from gls.model import PRESETS, ModelConfig, build_model, kv_bytes_per_token, training_memory
 
 
 def _note(msg: str) -> None:
     print(f"[viz] {msg}", file=sys.stderr)
+
+
+def _strip_size_footer(rendered: str) -> str:
+    """Drop torchinfo's trailing four-line size block (Input size / Forward-
+    backward pass size / Params size / Estimated Total Size). It is computed by
+    summing every module output tensor in fp32 - see the module docstring -
+    and :func:`gls.model.training_memory` replaces it in the note. Raises if
+    torchinfo's format shifts, so a version bump fails loudly rather than
+    silently reprinting the footer."""
+    lines = rendered.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("Input size"):
+            return "\n".join(lines[:i])  # lines[:i] ends with the divider after mult-adds
+    raise RuntimeError(
+        "torchinfo summary has no 'Input size' footer line; viz._strip_size_footer needs a look"
+    )
 
 
 def _resolve(tier: str) -> ModelConfig:
@@ -51,13 +69,25 @@ def summary(tier: str, *, batch_size: int = 8, block_size: int | None = None) ->
         depth=3,
         verbose=0,
     )
-    print(stats)
+    print(_strip_size_footer(str(stats)))
     # torchinfo's "Total params" counts the tied lm_head separately from the
     # embedding - num_parameters() dedupes, and is the number the tier tables use.
+    n = model.num_parameters()
     _note(
         f"tier={tier}  batch={batch_size}  block_size={seq}  "
-        f"params={model.num_parameters():,} (tied; torchinfo's total double-counts the "
-        f"embedding)  KV={kv_bytes_per_token(cfg) / 1024:.1f} KiB/token"
+        f"params={n:,} (tied; torchinfo's total double-counts the embedding)  "
+        f"KV={kv_bytes_per_token(cfg) / 1024:.1f} KiB/token"
+    )
+    g = training_memory(cfg, batch_size=batch_size, seq_len=seq, n_params=n).as_gib()
+    _note(
+        f"train VRAM estimate (full AdamW, compile): {g['total']:.1f} GiB  =  "
+        f"residency {g['residency']:.1f} (weights {g['weights']:.1f} + grads {g['grads']:.1f} "
+        f"+ moments {g['optimizer']:.1f})  +  activations {g['activations']:.1f}  +  "
+        f"logits {g['logits']:.1f}  +  overhead {g['overhead']:.1f}"
+    )
+    _note(
+        "size a rental from the run's train/peak_mem_gib once it exists; this estimate is the "
+        "before-you-rent number and errs a few percent high"
     )
 
 
