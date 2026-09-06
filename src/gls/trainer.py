@@ -78,6 +78,28 @@ def param_groups(model: nn.Module, weight_decay: float) -> list[dict[str, Any]]:
     ]
 
 
+def build_optimizer(model: nn.Module, cfg: TrainConfig, *, fused: bool) -> torch.optim.Optimizer:
+    """AdamW, full-precision moments or bitsandbytes 8-bit.
+
+    ``adamw8bit`` keeps the two moment buffers as int8 with per-block scales:
+    ~2 B/param instead of ~8, so residency drops from 16 to 10 B/param
+    (hardware.md's VRAM table). bitsandbytes is an optional dependency - the
+    import hint mirrors how ``gls.viz`` treats torchinfo.
+    """
+    groups = param_groups(model, cfg.weight_decay)
+    if cfg.optimizer == "adamw":
+        return torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas, fused=fused)
+    if cfg.optimizer == "adamw8bit":
+        try:
+            from bitsandbytes.optim import AdamW8bit  # pyright: ignore[reportMissingImports]
+        except ImportError:
+            raise SystemExit(
+                "optimizer='adamw8bit' needs bitsandbytes - run `uv sync --group optim`"
+            ) from None
+        return AdamW8bit(groups, lr=cfg.lr, betas=cfg.betas)
+    raise SystemExit(f"unknown optimizer {cfg.optimizer!r}; choose 'adamw' or 'adamw8bit'")
+
+
 def global_grad_norm(model: nn.Module) -> float:
     """Total L2 norm over all gradients, for logging when clipping is disabled
     (``clip_grad_norm_`` returns this for free when it is on)."""
@@ -105,12 +127,7 @@ class Trainer:
         # prefix; the step shapes (batch_size x block_size) are static, so it
         # compiles once and never re-traces.
         self._fwd = torch.compile(model) if cfg.compile else model
-        self.opt = torch.optim.AdamW(
-            param_groups(model, cfg.weight_decay),
-            lr=cfg.lr,
-            betas=cfg.betas,
-            fused=rt.fused_optimizer,
-        )
+        self.opt = build_optimizer(model, cfg, fused=rt.fused_optimizer)
 
     # -- construction --------------------------------------------------- #
 
@@ -141,6 +158,13 @@ class Trainer:
         load would leave it pointing at orphaned tensors.
         """
         model, state = checkpoint.load(ckpt_dir, rt.device)
+        saved_opt = state.train_config.get("optimizer", "adamw")
+        if saved_opt != cfg.optimizer:
+            raise SystemExit(
+                f"resume optimizer mismatch: checkpoint was written with "
+                f"optimizer={saved_opt!r}, this run has {cfg.optimizer!r}. The moment "
+                f"buffers are not interchangeable - resume with the original."
+            )
         state.restore_rng(sampler_gen)
         trainer = cls(model, cfg, rt)
         trainer.opt.load_state_dict(state.optimizer)

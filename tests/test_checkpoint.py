@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 
 import numpy as np
@@ -12,7 +13,7 @@ from gls.checkpoint import CKPT_SUBDIR, TrainerState, latest_dir, resolve_resume
 from gls.data import PackedData
 from gls.model import PRESETS, GLSModel
 from gls.train import TrainConfig, lr_at
-from gls.trainer import Runtime, Trainer
+from gls.trainer import Runtime, Trainer, build_optimizer
 
 
 def _tiny():
@@ -136,6 +137,50 @@ def test_trainer_init_from_is_fresh_optimizer_inherited_weights(tmp_path):
         assert torch.equal(a, b)
     # ...optimizer and step are not: a fine-tune starts at zero.
     assert all(not st for st in trainer.opt.state_dict()["state"].values())
+
+
+def test_build_optimizer_selects_by_name():
+    model = GLSModel(_tiny())
+    cfg = TrainConfig()
+    assert cfg.optimizer == "adamw"  # default is unchanged behaviour
+    assert isinstance(build_optimizer(model, cfg, fused=False), torch.optim.AdamW)
+
+    from dataclasses import replace
+
+    with pytest.raises(SystemExit, match="unknown optimizer"):
+        build_optimizer(model, replace(cfg, optimizer="lamb"), fused=False)
+
+
+def test_build_optimizer_adamw8bit_needs_bitsandbytes():
+    if importlib.util.find_spec("bitsandbytes") is not None:
+        pytest.skip("bitsandbytes installed - the install-hint path is not reachable")
+    from dataclasses import replace
+
+    cfg = replace(TrainConfig(), optimizer="adamw8bit")
+    with pytest.raises(SystemExit, match="bitsandbytes"):
+        build_optimizer(GLSModel(_tiny()), cfg, fused=False)
+
+
+def test_resume_rejects_optimizer_mismatch(tmp_path):
+    from dataclasses import replace
+
+    cfg = TrainConfig(steps=2, batch_size=2, grad_accum=1, block_size=16, warmup_steps=1, seed=0)
+    rt = Runtime.resolve("cpu")
+    period = np.tile(np.arange(32, dtype=np.uint16), 500)
+    bin_path = tmp_path / "toy.bin"
+    period.tofile(bin_path)
+
+    trainer = Trainer.fresh(_tiny(), cfg, rt)
+    gen = torch.Generator().manual_seed(0)
+    trainer.set_lr(lr_at(0, cfg))
+    trainer.train_step(PackedData(bin_path, block_size=16), gen)
+    trainer.save(
+        tmp_path / "r", 1, gen, PackedData(bin_path, block_size=16), val_loss=None, best_val=None
+    )
+    ckpt = latest_dir(tmp_path / "r")
+    assert ckpt is not None
+    with pytest.raises(SystemExit, match="optimizer mismatch"):
+        Trainer.resume(ckpt, replace(cfg, optimizer="adamw8bit"), rt, torch.Generator())
 
 
 def test_lr_schedule_is_step_addressable():
