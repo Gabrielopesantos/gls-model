@@ -20,7 +20,7 @@ jobs:
           cache-dependency-glob: uv.lock
 
       - name: Install (CPU torch)
-        # --no-sources bypasses the cu129 index pin in pyproject.toml
+        # --no-sources bypasses the cu132 index pin in pyproject.toml
         # ([tool.uv.sources]); --torch-backend=cpu then resolves the small CPU
         # wheel instead of the ~2.5 GB CUDA one. Groups match devenv's `uv.sync`
         # (dev + track + infra) so pyright sees wandb/vastai; the `eval` group

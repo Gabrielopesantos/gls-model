@@ -8,10 +8,10 @@
 #
 # Knobs (all optional; defaults reproduce the original 1x80GB template):
 #   GPU_COUNT=1   GPU_RAM=79   DISK=60
-#   VAST_IMAGE=vastai/base-image:cuda-12.9.2-auto
+#   VAST_IMAGE=vastai/base-image:cuda-13.2.1-auto
 #   REMOTE_ROOT=/workspace/gls-model
 #   PY_VERSION=3.12
-#   CUDA_VERS=12.4   # offer filter floor; see the cuda_vers rationale below
+#   CUDA_VERS=13.0   # offer filter floor; see the cuda_vers rationale below
 #   TEMPLATE_NAME=gls-model-${GPU_COUNT}x${GPU_RAM}gb
 #   EXTRA_SEARCH=            # appended to the offer filter, e.g. 'geolocation notin [CN]'
 #
@@ -27,10 +27,10 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GPU_COUNT="${GPU_COUNT:-1}"
 GPU_RAM="${GPU_RAM:-40}"   # GB floor; vast's search takes GB and stores MB itself
 DISK="${DISK:-60}"
-VAST_IMAGE="${VAST_IMAGE:-vastai/base-image:cuda-12.9.2-auto}"
+VAST_IMAGE="${VAST_IMAGE:-vastai/base-image:cuda-13.2.1-auto}"
 REMOTE_ROOT="${REMOTE_ROOT:-/workspace/gls-model}"
 PY_VERSION="${PY_VERSION:-3.12}"
-CUDA_VERS="${CUDA_VERS:-12.4}"
+CUDA_VERS="${CUDA_VERS:-13.0}"
 TEMPLATE_NAME="${TEMPLATE_NAME:-gls-model-${GPU_COUNT}x${GPU_RAM}gb}"
 EXTRA_SEARCH="${EXTRA_SEARCH:-}"
 
@@ -38,9 +38,9 @@ EXTRA_SEARCH="${EXTRA_SEARCH:-}"
 # the interpreter without being edited.
 ENV_STR="-e GLS_ROOT=$REMOTE_ROOT -e HF_HOME=/workspace/hf-cache -e PY_VERSION=$PY_VERSION -e PYTHONUNBUFFERED=1 -e TOKENIZERS_PARALLELISM=false -e WANDB_PROJECT=gls-model"
 
-# The machine shape. CUDA_VERS defaults to 12.4, not 12.9 - CUDA 12.x
-# minor-version compat means the cu129 torch wheels run on any driver >=525
-# (see pyproject.toml's cu129 rationale).
+# The machine shape. CUDA_VERS defaults to 13.0, not 13.2 - CUDA 13.x
+# minor-version compat means the cu132 torch wheels run on any driver >=580
+# (see pyproject.toml's cu132 rationale).
 SEARCH="num_gpus=$GPU_COUNT gpu_ram>=$GPU_RAM disk_space>=$DISK cuda_vers>=$CUDA_VERS reliability>0.98 inet_down>=500 inet_up>=200 direct_port_count>=2 rentable=true verified=true"
 [ -n "$EXTRA_SEARCH" ] && SEARCH="$SEARCH $EXTRA_SEARCH"
 

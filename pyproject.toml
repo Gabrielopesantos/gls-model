@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "From-scratch decoder-only transformer: training, fine-tuning, and inference infrastructure."
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "torch>=2.13.0",
+    "torch>=2.16.0",
     "numpy>=2.1",
     "datasets>=3.0",
     "tokenizers>=0.21",
@@ -41,19 +41,18 @@ viz = [
     "torchview>=0.2.6",
 ]
 
-# Torch is pulled from the CUDA 12.9 wheel index rather than PyPI. cu129 over
-# cu130 on purpose: CUDA 12.x minor-version compatibility means these wheels run
-# on any driver >= 525, which covers both this machine (580.142) and a Lambda
-# Labs instance that happens to ship an older driver. cu130 would require
-# driver >= 580 everywhere. To switch, change the URL and the name in both
-# places below.
+# Torch is pulled from the CUDA 13.2 wheel index rather than PyPI. The cu12x
+# indexes stop at torch 2.13/2.14; cu132 carries current torch (2.16). CUDA 13.x
+# wheels need driver >= 580 (this machine: 620.73), so rented boxes are filtered
+# on cuda_vers >= 13.0 in infra/vast/create-template.sh. To switch, change the
+# URL and the name in both places below.
 [[tool.uv.index]]
-name = "pytorch-cu129"
-url = "https://download.pytorch.org/whl/cu129"
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
 [tool.uv.sources]
-torch = [{ index = "pytorch-cu129", marker = "sys_platform == 'linux'" }]
+torch = [{ index = "pytorch-cu132", marker = "sys_platform == 'linux'" }]
 
 [build-system]
 requires = ["hatchling"]
