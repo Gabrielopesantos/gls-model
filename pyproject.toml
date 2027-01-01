@@ -34,6 +34,12 @@ track = [
 infra = [
     "vastai>=1.5.6",
 ]
+# `optimizer = "adamw8bit"` in a train config - int8 AdamW moment buffers,
+# ~6 B/param less residency. Optional: gls.trainer.build_optimizer raises an
+# install hint when it is missing, the same way gls.viz treats torchinfo.
+optim = [
+    "bitsandbytes>=0.43",
+]
 # `gls model summary` (torchinfo: per-layer table + activation estimate) and its
 # optional diagram (torchview, also needs the graphviz binary - see devenv.nix).
 viz = [

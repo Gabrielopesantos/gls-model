@@ -20,6 +20,7 @@ from gls.model import (
     build_rope_cache,
     llama_config_dict,
     to_llama_state_dict,
+    training_memory,
 )
 
 # Parameter counts from privatedocs/plan/model-sizes.md#tiers, recomputed by the
@@ -82,14 +83,79 @@ def test_flops_per_token_is_the_palm_estimate():
     cfg = PRESETS["small"]
     model = GLSModel(cfg)
     seq = 128
-    expected = (
-        6 * model.num_parameters(trainable_only=False) + 12 * cfg.n_layers * cfg.d_model * seq
-    )
-    assert model.flops_per_token(seq) == expected
+    params_term = 6 * model.num_parameters(trainable_only=False)
+    assert model.flops_per_token(seq) == params_term + 12 * cfg.n_layers * cfg.d_model * seq
     # attention term scales with context
     assert model.flops_per_token(256) - model.flops_per_token(128) == (
         12 * cfg.n_layers * cfg.d_model * 128
     )
+
+
+def test_flops_per_token_causal_halves_the_attention_term():
+    cfg = PRESETS["small"]
+    model = GLSModel(cfg)
+    seq = 128
+    params_term = 6 * model.num_parameters(trainable_only=False)
+    attn = 12 * cfg.n_layers * cfg.d_model * seq
+    assert model.flops_per_token(seq, causal=True) == params_term + attn // 2
+    # the 6N parameter term is identical; only attention differs
+    diff = model.flops_per_token(seq) - model.flops_per_token(seq, causal=True)
+    assert diff == attn // 2
+
+
+# --- training-memory estimate ----------------------------------------------
+
+
+def test_training_memory_matches_measured_medium_run():
+    # Reference: the full `medium-fineweb` pretrain reported
+    # `train/peak_mem_gib` = 21.9 GiB, flat across all 20000 steps, on an
+    # A100 40GB SXM4 at batch 8 / seq 2048 / compile=true (full AdamW).
+    # See privatedocs/reference/hardware.md#vram-budget-formulas.
+    #
+    # That run predates `enable_gqa=True` (which a 4070 micro-benchmark puts at
+    # ~0.1 GiB/row, so ~0.9 GiB at batch 8), so the estimate is expected to land
+    # a little *under* 21.9 now - the true post-gqa A100 peak has not been
+    # re-measured. Band: within -8% / +10% of the reference.
+    REFERENCE_GIB = 21.9
+    n = DOC_PARAM_COUNTS["medium"]
+    est = training_memory(PRESETS["medium"], batch_size=8, seq_len=2048, n_params=n, compiled=True)
+    rel = (est.total / 1024**3 - REFERENCE_GIB) / REFERENCE_GIB
+    assert -0.08 <= rel <= 0.10, f"{est.as_gib()['total']:.2f} GiB vs reference {REFERENCE_GIB}"
+
+
+def test_training_memory_residency_is_bytes_per_param():
+    n = DOC_PARAM_COUNTS["small"]
+    full = training_memory(PRESETS["small"], batch_size=1, seq_len=512, n_params=n)
+    assert full.residency == n * 16  # fp32 weights + fp32 grads + two fp32 moments
+    eightbit = training_memory(
+        PRESETS["small"], batch_size=1, seq_len=512, n_params=n, optimizer_bytes_per_param=10
+    )
+    assert eightbit.residency == n * 10  # int8 moment pair
+    assert eightbit.activations == full.activations  # optimizer choice is residency only
+
+
+def test_training_memory_activations_scale_linearly():
+    cfg, n = PRESETS["medium"], DOC_PARAM_COUNTS["medium"]
+    a1 = training_memory(cfg, batch_size=1, seq_len=2048, n_params=n)
+    a4 = training_memory(cfg, batch_size=4, seq_len=2048, n_params=n)
+    # everything that is not fixed residency + overhead scales with batch
+    per_row = (a4.activations + a4.logits - a1.activations - a1.logits) / 3
+    assert per_row == a1.activations + a1.logits
+
+
+def test_training_memory_eager_costs_more_than_compiled():
+    cfg, n = PRESETS["medium"], DOC_PARAM_COUNTS["medium"]
+    eager = training_memory(cfg, batch_size=8, seq_len=2048, n_params=n, compiled=False)
+    compiled = training_memory(cfg, batch_size=8, seq_len=2048, n_params=n, compiled=True)
+    assert eager.activations > compiled.activations
+
+
+def test_training_memory_loss_chunks_shrinks_logits():
+    cfg, n = PRESETS["medium"], DOC_PARAM_COUNTS["medium"]
+    whole = training_memory(cfg, batch_size=8, seq_len=2048, n_params=n)
+    chunked = training_memory(cfg, batch_size=8, seq_len=2048, n_params=n, loss_chunks=8)
+    assert chunked.logits == whole.logits // 8
+    assert chunked.activations == whole.activations
 
 
 # --- RoPE contributes zero parameters ---------------------------------------
