@@ -25,9 +25,16 @@ jobs:
         # wheel instead of the ~2.5 GB CUDA one. Groups match devenv's `uv.sync`
         # (dev + track + infra) so pyright sees wandb/vastai; the `eval` group
         # (lm-eval, transformers) stays out - those tests importorskip.
+        # `uv pip install` ignores uv.lock, so the locked versions are passed as
+        # constraints; otherwise CI tests whatever was released today. The sed
+        # drops the +cu132 local tag from torch so the CPU wheel still matches.
         run: |
           uv venv --python 3.12
+          uv export --frozen --no-hashes --no-header --no-emit-project \
+            --group dev --group track --group infra \
+            | sed -E 's/^torch==([^+ ]+)\+[^ ]+/torch==\1/' > "$RUNNER_TEMP/constraints.txt"
           uv pip install --no-sources --torch-backend=cpu \
+            -c "$RUNNER_TEMP/constraints.txt" \
             --group dev --group track --group infra --editable .
 
       - run: uv run --no-sync ruff format --check .
