@@ -36,6 +36,10 @@
   # kernels dispatch through Triton - skips that probe.
   env.TRITON_LIBCUDA_PATH = "${pkgs.addDriverRunpath.driverLink}/lib";
 
+  # Triton 3.9 warns when this is unset and will flip the default to off in 3.10.
+  # Pin the current behaviour (FP fusion on) so numerics do not change silently.
+  env.TRITON_DEFAULT_FP_FUSION = "1";
+
   packages = [
     pkgs.nvitop
     pkgs.graphviz # `gls model summary --graph` (torchview) shells out to `dot`

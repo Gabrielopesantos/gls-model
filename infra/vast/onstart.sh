@@ -57,6 +57,7 @@ export HF_HOME="$HF_HOME"
 export PATH="/usr/local/bin:\$PATH"
 export PYTHONUNBUFFERED=1
 export TOKENIZERS_PARALLELISM=false
+export TRITON_DEFAULT_FP_FUSION=1   # mirrors devenv.nix
 export GLS_REMOTE="\${GLS_REMOTE:-b2}"
 if [ -f "$GLS_ROOT/.env" ]; then
 	set -a
